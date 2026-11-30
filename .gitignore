@@ -1,0 +1,28 @@
+# Visual Studio / Rider
+.vs/
+.idea/
+*.user
+*.suo
+*.DotSettings.user
+
+# Build output
+[Bb]in/
+[Oo]bj/
+[Dd]ebug/
+[Rr]elease/
+TestResults/
+*.log
+
+# NuGet
+packages/
+*.nupkg
+
+# Secrets and local config
+appsettings.Local.json
+secrets.json
+.env
+.env.*
+*.pfx
+*.key
+*.pem
+*.p12

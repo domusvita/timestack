@@ -1,0 +1,8 @@
+<Solution>
+  <Project Path="../tests/TimeStack.Application.Tests/TimeStack.Application.Tests.csproj" Id="76c5d67d-941f-418c-9186-7458e68b310c" />
+  <Project Path="../tests/TimeStack.Domain.Tests/TimeStack.Domain.Tests.csproj" Id="c0632950-4a29-41ce-bd28-5975c74f09bb" />
+  <Project Path="TimeStack.Application/TimeStack.Application.csproj" />
+  <Project Path="TimeStack.Domain/TimeStack.Domain.csproj" />
+  <Project Path="TimeStack.Infrastructure/TimeStack.Infrastructure.csproj" />
+  <Project Path="TimeStack.Web/TimeStack.Web.csproj" />
+</Solution>
