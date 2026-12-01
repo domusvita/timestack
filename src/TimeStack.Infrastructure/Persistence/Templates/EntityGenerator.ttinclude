@@ -1,0 +1,82 @@
+<#@ import namespace="System" #>
+<#@ import namespace="System.Collections.Generic" #>
+<#@ import namespace="System.Linq" #>
+<#@ import namespace="System.Text" #>
+<#+
+// ---------------------------------------------------------------------------------------------
+// EntityGenerator.ttinclude
+//
+// Emits one persistence-ignorant POCO per table into TimeStack.Domain/Entities. The Domain
+// project has no EF Core reference, so the classes carry no attributes - all mapping lives in the
+// Infrastructure configuration classes. Classes are partial so behaviour can be added by hand.
+// ---------------------------------------------------------------------------------------------
+class EntityGenerator
+{
+    readonly string _namespace;
+
+    public EntityGenerator(string entityNamespace)
+    {
+        _namespace = entityNamespace;
+    }
+
+    public string FileName(DbTable table)
+    {
+        return table.EntityName + ".g.cs";
+    }
+
+    public string Generate(DbTable table)
+    {
+        var sb = new StringBuilder();
+        sb.Append(GeneratedFileWriter.Header);
+        sb.AppendLine();
+        sb.AppendLine("namespace " + _namespace + ";");
+        sb.AppendLine();
+        sb.AppendLine("/// <summary>");
+        sb.AppendLine("/// Represents a row of <c>" + table.Schema + "." + table.Name + "</c>.");
+        sb.AppendLine("/// </summary>");
+        sb.AppendLine("public partial class " + table.EntityName);
+        sb.AppendLine("{");
+
+        var members = new List<string>();
+
+        foreach (var column in table.Columns)
+        {
+            var summary = "Gets or sets the <c>" + column.Name + "</c> column"
+                + (table.PrimaryKey.Contains(column) ? " (primary key)" : "") + ".";
+            members.Add(
+                "    /// <summary>" + summary + "</summary>\n" +
+                "    public " + column.TypeName + " " + column.PropertyName + " { get; set; }" + Initializer(column));
+        }
+
+        foreach (var fk in table.ForeignKeys)
+        {
+            var type = fk.Principal.EntityName;
+            members.Add(
+                "    /// <summary>Gets or sets the related <see cref=\"" + type + "\"/> (<c>" + fk.Name + "</c>).</summary>\n" +
+                (fk.IsRequired
+                    ? "    public " + type + " " + fk.ReferenceName + " { get; set; } = null!;"
+                    : "    public " + type + "? " + fk.ReferenceName + " { get; set; }"));
+        }
+
+        foreach (var fk in table.ReferencingKeys.OrderBy(k => k.CollectionName, StringComparer.Ordinal))
+        {
+            var type = fk.Dependent.EntityName;
+            members.Add(
+                "    /// <summary>Gets the <see cref=\"" + type + "\"/> rows that reference this row (<c>" + fk.Name + "</c>).</summary>\n" +
+                "    public ICollection<" + type + "> " + fk.CollectionName + " { get; set; } = [];");
+        }
+
+        sb.AppendLine(string.Join("\n\n", members));
+        sb.AppendLine("}");
+        return sb.ToString();
+    }
+
+    static string Initializer(DbColumn column)
+    {
+        if (column.IsNullable) return "";
+        if (column.ClrType == "string") return " = string.Empty;";
+        if (column.ClrType == "byte[]") return " = [];";
+        return "";
+    }
+}
+#>

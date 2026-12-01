@@ -1,0 +1,407 @@
+<#@ assembly name="System.Core" #>
+<#@ assembly name="System.Data" #>
+<#@ import namespace="System" #>
+<#@ import namespace="System.Collections.Generic" #>
+<#@ import namespace="System.Data" #>
+<#@ import namespace="System.Data.SqlClient" #>
+<#@ import namespace="System.IO" #>
+<#@ import namespace="System.Linq" #>
+<#@ import namespace="System.Text" #>
+<#@ import namespace="System.Text.RegularExpressions" #>
+<#+
+// ---------------------------------------------------------------------------------------------
+// SchemaReader.ttinclude
+//
+// Reads the table structure of the TimeStack SQL Server database into a small in-memory model
+// (Table / Column / Key / Index / ForeignKey). Everything the generators emit is derived from
+// this model, so the only source of truth is the database itself.
+//
+// NOTE: written in C# 6 syntax on purpose - Visual Studio's T4 host compiles templates with an
+// older language version than the projects themselves.
+// ---------------------------------------------------------------------------------------------
+
+/// <summary>Where the connection string comes from, in priority order.</summary>
+static class ConnectionStringLocator
+{
+    public const string SettingsKey = "TimeStackDb";
+    public const string EnvironmentVariable = "TIMESTACK_CONNECTION_STRING";
+
+    public static string Locate(string webProjectFile)
+    {
+        // 1. Explicit override (handy for CI or a one-off against another database).
+        var fromEnvironment = Environment.GetEnvironmentVariable(EnvironmentVariable);
+        if (!string.IsNullOrWhiteSpace(fromEnvironment))
+            return fromEnvironment;
+
+        // 2. User secrets of the web project: %APPDATA%\Microsoft\UserSecrets\<UserSecretsId>\secrets.json
+        if (!File.Exists(webProjectFile))
+            throw new FileNotFoundException("Web project file not found: " + webProjectFile);
+
+        var projectXml = File.ReadAllText(webProjectFile);
+        var idMatch = Regex.Match(projectXml, @"<UserSecretsId>\s*([^<\s]+)\s*</UserSecretsId>");
+        if (!idMatch.Success)
+            throw new InvalidOperationException("No <UserSecretsId> found in " + webProjectFile);
+
+        var appData = Environment.GetEnvironmentVariable("APPDATA");
+        var secretsRoot = !string.IsNullOrEmpty(appData)
+            ? Path.Combine(appData, "Microsoft", "UserSecrets")
+            : Path.Combine(Environment.GetEnvironmentVariable("HOME") ?? "", ".microsoft", "usersecrets");
+        var secretsFile = Path.Combine(secretsRoot, idMatch.Groups[1].Value, "secrets.json");
+        if (!File.Exists(secretsFile))
+            throw new FileNotFoundException("User secrets file not found: " + secretsFile);
+
+        var json = File.ReadAllText(secretsFile);
+        const string value = @"""((?:[^""\\]|\\.)*)""";
+
+        // Nested form: { "ConnectionStrings": { "TimeStackDb": "..." } }
+        var nested = Regex.Match(json, @"""ConnectionStrings""\s*:\s*\{[^}]*?""" + SettingsKey + @"""\s*:\s*" + value, RegexOptions.Singleline);
+        // Flat form: { "ConnectionStrings:TimeStackDb": "..." }
+        var flat = Regex.Match(json, @"""ConnectionStrings:" + SettingsKey + @"""\s*:\s*" + value);
+
+        var match = nested.Success ? nested : flat;
+        if (!match.Success)
+            throw new InvalidOperationException("ConnectionStrings:" + SettingsKey + " not found in " + secretsFile);
+
+        return Regex.Unescape(match.Groups[1].Value);
+    }
+}
+
+class DbColumn
+{
+    public string Name;
+    public string PropertyName;
+    public string SqlType;
+    public string ClrType;          // without nullable annotation
+    public bool IsNullable;
+    public int MaxLength;           // characters / bytes; -1 = MAX
+    public int Precision;
+    public int Scale;
+    public bool IsIdentity;
+    public bool IsComputed;
+    public string ComputedSql;
+    public string DefaultSql;       // without the surrounding parentheses SQL Server adds
+    public bool IsRowVersion { get { return SqlType == "timestamp" || SqlType == "rowversion"; } }
+    public bool IsString { get { return ClrType == "string"; } }
+    public bool IsUnicode { get { return SqlType.StartsWith("n"); } }
+    public bool IsFixedLength { get { return SqlType == "char" || SqlType == "nchar" || SqlType == "binary"; } }
+    public bool IsValueType { get { return ClrType != "string" && ClrType != "byte[]"; } }
+
+    /// <summary>C# type including the nullable annotation, e.g. <c>int?</c>.</summary>
+    public string TypeName { get { return IsNullable ? ClrType + "?" : ClrType; } }
+}
+
+class DbIndex
+{
+    public string Name;
+    public bool IsUnique;
+    public string Filter;
+    public List<DbColumn> Columns = new List<DbColumn>();
+}
+
+class DbForeignKey
+{
+    public string Name;
+    public DbTable Dependent;
+    public DbTable Principal;
+    public List<DbColumn> DependentColumns = new List<DbColumn>();
+    public List<DbColumn> PrincipalColumns = new List<DbColumn>();
+    public string DeleteAction;     // NO_ACTION, CASCADE, SET_NULL, SET_DEFAULT
+
+    /// <summary>Reference navigation on the dependent entity, e.g. <c>Category</c> or <c>ParentHistoricalEvent</c>.</summary>
+    public string ReferenceName;
+
+    /// <summary>Collection navigation on the principal entity, e.g. <c>HistoricalEventCategories</c>.</summary>
+    public string CollectionName;
+
+    public bool IsRequired { get { return DependentColumns.All(c => !c.IsNullable); } }
+}
+
+class DbTable
+{
+    public string Schema;
+    public string Name;
+    public string EntityName;
+    public List<DbColumn> Columns = new List<DbColumn>();
+    public string PrimaryKeyName;
+    public List<DbColumn> PrimaryKey = new List<DbColumn>();
+    public List<DbIndex> Indexes = new List<DbIndex>();
+    public List<DbForeignKey> ForeignKeys = new List<DbForeignKey>();       // this table is the dependent
+    public List<DbForeignKey> ReferencingKeys = new List<DbForeignKey>();   // this table is the principal
+}
+
+/// <summary>Naming rules shared by every generator.</summary>
+static class Naming
+{
+    /// <summary>"CategoryID" -> "CategoryId", "CategoryUUID" -> "CategoryUuid".</summary>
+    public static string ToPropertyName(string columnName)
+    {
+        var name = Regex.Replace(columnName, @"[^A-Za-z0-9_]", "_");
+        name = Regex.Replace(name, @"UUID$", "Uuid");
+        name = Regex.Replace(name, @"(?<=[a-z0-9])ID$", "Id");
+        name = Regex.Replace(name, @"^ID$", "Id");
+        return char.ToUpperInvariant(name[0]) + name.Substring(1);
+    }
+
+    /// <summary>Very small singulariser - enough for the names used in this schema. Add exceptions in the entry template.</summary>
+    public static string Singularize(string name)
+    {
+        if (name.EndsWith("ies", StringComparison.Ordinal)) return name.Substring(0, name.Length - 3) + "y";
+        if (name.EndsWith("sses", StringComparison.Ordinal)) return name.Substring(0, name.Length - 2);
+        if (name.EndsWith("s", StringComparison.Ordinal) && !name.EndsWith("ss", StringComparison.Ordinal)) return name.Substring(0, name.Length - 1);
+        return name;
+    }
+
+    public static string Pluralize(string name)
+    {
+        if (name.EndsWith("y", StringComparison.Ordinal) && name.Length > 1 && "aeiou".IndexOf(char.ToLowerInvariant(name[name.Length - 2])) < 0)
+            return name.Substring(0, name.Length - 1) + "ies";
+        if (name.EndsWith("s", StringComparison.Ordinal) || name.EndsWith("x", StringComparison.Ordinal)) return name + "es";
+        return name + "s";
+    }
+}
+
+class SchemaReader
+{
+    static readonly Dictionary<string, string> ClrTypes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+    {
+        { "bit", "bool" }, { "tinyint", "byte" }, { "smallint", "short" }, { "int", "int" }, { "bigint", "long" },
+        { "decimal", "decimal" }, { "numeric", "decimal" }, { "money", "decimal" }, { "smallmoney", "decimal" },
+        { "float", "double" }, { "real", "float" },
+        { "date", "DateOnly" }, { "time", "TimeOnly" }, { "datetime", "DateTime" }, { "datetime2", "DateTime" },
+        { "smalldatetime", "DateTime" }, { "datetimeoffset", "DateTimeOffset" },
+        { "uniqueidentifier", "Guid" },
+        { "char", "string" }, { "varchar", "string" }, { "nchar", "string" }, { "nvarchar", "string" },
+        { "text", "string" }, { "ntext", "string" }, { "xml", "string" },
+        { "binary", "byte[]" }, { "varbinary", "byte[]" }, { "image", "byte[]" },
+        { "timestamp", "byte[]" }, { "rowversion", "byte[]" },
+    };
+
+    readonly string _connectionString;
+    readonly Func<string, bool> _isExcluded;
+    readonly Dictionary<string, string> _entityNames;
+    readonly Dictionary<string, string> _propertyNames;
+
+    public SchemaReader(string connectionString, Func<string, bool> isExcluded,
+        Dictionary<string, string> entityNames, Dictionary<string, string> propertyNames)
+    {
+        _connectionString = connectionString;
+        _isExcluded = isExcluded;
+        _entityNames = entityNames;
+        _propertyNames = propertyNames;
+    }
+
+    public List<DbTable> Read()
+    {
+        var tables = new Dictionary<int, DbTable>();
+        var columns = new Dictionary<int, Dictionary<int, DbColumn>>();   // object_id -> column_id -> column
+
+        using (var connection = new SqlConnection(_connectionString))
+        {
+            connection.Open();
+
+            // ---- tables ----------------------------------------------------------------------------
+            foreach (var row in Query(connection, @"
+                SELECT t.object_id, s.name, t.name
+                FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id
+                WHERE t.is_ms_shipped = 0
+                ORDER BY s.name, t.name"))
+            {
+                var table = new DbTable { Schema = (string)row[1], Name = (string)row[2] };
+                if (_isExcluded(table.Name)) continue;
+
+                string entityName;
+                table.EntityName = _entityNames.TryGetValue(table.Name, out entityName) ? entityName : Naming.Singularize(table.Name);
+                tables[(int)row[0]] = table;
+                columns[(int)row[0]] = new Dictionary<int, DbColumn>();
+            }
+
+            // ---- columns ---------------------------------------------------------------------------
+            foreach (var row in Query(connection, @"
+                SELECT c.object_id, c.column_id, c.name, TYPE_NAME(c.system_type_id), c.max_length, c.precision, c.scale,
+                       c.is_nullable, c.is_identity, c.is_computed, dc.definition, cc.definition
+                FROM sys.columns c
+                LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
+                LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id
+                ORDER BY c.object_id, c.column_id"))
+            {
+                DbTable table;
+                if (!tables.TryGetValue((int)row[0], out table)) continue;
+
+                var sqlType = ((string)row[3]).ToLowerInvariant();
+                string clrType;
+                if (!ClrTypes.TryGetValue(sqlType, out clrType))
+                    throw new NotSupportedException(string.Format("Column {0}.{1} has unsupported SQL type '{2}'. Extend SchemaReader.ClrTypes.", table.Name, row[2], sqlType));
+
+                var maxLength = (int)(short)row[4];
+                if (maxLength > 0 && (sqlType == "nchar" || sqlType == "nvarchar")) maxLength /= 2;   // sys.columns reports bytes
+
+                var column = new DbColumn
+                {
+                    Name = (string)row[2],
+                    SqlType = sqlType,
+                    ClrType = clrType,
+                    MaxLength = maxLength,
+                    Precision = (byte)row[5],
+                    Scale = (byte)row[6],
+                    IsNullable = (bool)row[7],
+                    IsIdentity = (bool)row[8],
+                    IsComputed = (bool)row[9],
+                    DefaultSql = row[10] == DBNull.Value ? null : StripOuterParentheses((string)row[10]),
+                    ComputedSql = row[11] == DBNull.Value ? null : (string)row[11],
+                };
+
+                string propertyName;
+                column.PropertyName = _propertyNames.TryGetValue(table.Name + "." + column.Name, out propertyName)
+                    ? propertyName
+                    : Naming.ToPropertyName(column.Name);
+                if (column.PropertyName == table.EntityName)
+                    column.PropertyName += "Value";     // C# forbids a member with the same name as its type
+
+                table.Columns.Add(column);
+                columns[(int)row[0]][(int)row[1]] = column;
+            }
+
+            // ---- primary keys & indexes ------------------------------------------------------------
+            var indexes = new Dictionary<string, DbIndex>();
+            foreach (var row in Query(connection, @"
+                SELECT i.object_id, i.index_id, i.name, i.is_unique, i.is_primary_key, i.filter_definition, ic.column_id
+                FROM sys.indexes i
+                JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+                WHERE i.type > 0 AND i.is_hypothetical = 0 AND ic.is_included_column = 0 AND ic.key_ordinal > 0
+                ORDER BY i.object_id, i.index_id, ic.key_ordinal"))
+            {
+                DbTable table;
+                if (!tables.TryGetValue((int)row[0], out table)) continue;
+                var column = columns[(int)row[0]][(int)row[6]];
+
+                if ((bool)row[4])
+                {
+                    table.PrimaryKeyName = (string)row[2];
+                    table.PrimaryKey.Add(column);
+                    continue;
+                }
+
+                var key = row[0] + "/" + row[1];
+                DbIndex index;
+                if (!indexes.TryGetValue(key, out index))
+                {
+                    index = new DbIndex
+                    {
+                        Name = (string)row[2],
+                        IsUnique = (bool)row[3],
+                        Filter = row[5] == DBNull.Value ? null : (string)row[5],
+                    };
+                    indexes[key] = index;
+                    table.Indexes.Add(index);
+                }
+                index.Columns.Add(column);
+            }
+
+            // ---- foreign keys ----------------------------------------------------------------------
+            var foreignKeys = new Dictionary<int, DbForeignKey>();
+            var tablesById = tables;
+            foreach (var row in Query(connection, @"
+                SELECT fk.object_id, fk.name, fk.parent_object_id, fk.referenced_object_id, fk.delete_referential_action_desc,
+                       fkc.parent_column_id, fkc.referenced_column_id
+                FROM sys.foreign_keys fk
+                JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
+                ORDER BY fk.object_id, fkc.constraint_column_id"))
+            {
+                DbTable dependent, principal;
+                if (!tablesById.TryGetValue((int)row[2], out dependent) || !tablesById.TryGetValue((int)row[3], out principal))
+                    continue;   // references an excluded table (e.g. ASP.NET Identity)
+
+                DbForeignKey fk;
+                if (!foreignKeys.TryGetValue((int)row[0], out fk))
+                {
+                    fk = new DbForeignKey
+                    {
+                        Name = (string)row[1],
+                        Dependent = dependent,
+                        Principal = principal,
+                        DeleteAction = (string)row[4],
+                    };
+                    foreignKeys[(int)row[0]] = fk;
+                    dependent.ForeignKeys.Add(fk);
+                    principal.ReferencingKeys.Add(fk);
+                }
+                fk.DependentColumns.Add(columns[(int)row[2]][(int)row[5]]);
+                fk.PrincipalColumns.Add(columns[(int)row[3]][(int)row[6]]);
+            }
+        }
+
+        var result = tables.Values.OrderBy(t => t.Schema).ThenBy(t => t.Name).ToList();
+        foreach (var table in result)
+        {
+            if (table.PrimaryKey.Count == 0)
+                throw new InvalidOperationException("Table " + table.Schema + "." + table.Name + " has no primary key. Add one, or add the table to the excluded list.");
+
+            // Indexes that merely repeat the primary key columns add nothing to the EF model.
+            table.Indexes.RemoveAll(i => i.Columns.Select(c => c.Name).SequenceEqual(table.PrimaryKey.Select(c => c.Name)));
+        }
+
+        NameNavigations(result);
+        return result;
+    }
+
+    /// <summary>
+    /// Names navigation properties from the foreign key column ("ParentHistoricalEventID" -> "ParentHistoricalEvent"), which keeps
+    /// two keys that point at the same table apart. Collection names add the same qualifier ("ParentHistoricalEventRelationships").
+    /// </summary>
+    static void NameNavigations(List<DbTable> tables)
+    {
+        foreach (var table in tables)
+        {
+            foreach (var fk in table.ForeignKeys)
+            {
+                fk.ReferenceName = fk.DependentColumns.Count == 1
+                    ? Regex.Replace(fk.DependentColumns[0].PropertyName, "Id$", "")
+                    : fk.Principal.EntityName;
+                if (fk.ReferenceName.Length == 0 || fk.ReferenceName == fk.Dependent.EntityName)
+                    fk.ReferenceName = fk.Principal.EntityName;
+
+                // "Parent" + "HistoricalEventRelationships" when the reference is "ParentHistoricalEvent" and the principal is "HistoricalEvent".
+                var qualifier = fk.ReferenceName.EndsWith(fk.Principal.EntityName, StringComparison.Ordinal)
+                    ? fk.ReferenceName.Substring(0, fk.ReferenceName.Length - fk.Principal.EntityName.Length)
+                    : fk.ReferenceName;
+                var siblings = fk.Principal.ReferencingKeys.Count(k => k.Dependent == fk.Dependent);
+                fk.CollectionName = (siblings > 1 ? qualifier : "") + Naming.Pluralize(fk.Dependent.EntityName);
+            }
+        }
+    }
+
+    static string StripOuterParentheses(string sql)
+    {
+        while (sql.Length > 1 && sql[0] == '(' && sql[sql.Length - 1] == ')' && IsWrapped(sql))
+            sql = sql.Substring(1, sql.Length - 2);
+        return sql;
+    }
+
+    /// <summary>True when the first '(' is closed by the last ')' (so "(a)+(b)" is not stripped).</summary>
+    static bool IsWrapped(string sql)
+    {
+        var depth = 0;
+        for (var i = 0; i < sql.Length; i++)
+        {
+            if (sql[i] == '(') depth++;
+            else if (sql[i] == ')') depth--;
+            if (depth == 0 && i < sql.Length - 1) return false;
+        }
+        return true;
+    }
+
+    static IEnumerable<object[]> Query(SqlConnection connection, string sql)
+    {
+        using (var command = new SqlCommand(sql, connection))
+        using (var reader = command.ExecuteReader())
+        {
+            while (reader.Read())
+            {
+                var values = new object[reader.FieldCount];
+                reader.GetValues(values);
+                yield return values;
+            }
+        }
+    }
+}
+#>
