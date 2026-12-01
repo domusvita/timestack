@@ -1,0 +1,96 @@
+<#@ template debug="false" hostspecific="true" language="C#" #>
+<#@ output extension=".log" #>
+<#@ assembly name="System.Core" #>
+<#@ import namespace="System" #>
+<#@ import namespace="System.Collections.Generic" #>
+<#@ import namespace="System.IO" #>
+<#@ import namespace="System.Linq" #>
+<#
+// =============================================================================================
+// Persistence.tt - regenerates the data-access assets from the live TimeStack database schema.
+//
+//   TimeStack.Domain/Entities/<Entity>.g.cs                                  entity classes
+//   TimeStack.Infrastructure/Persistence/Configurations/<Entity>Configuration.g.cs
+//                                                                            EF Core mappings
+//   TimeStack.Infrastructure/Persistence/TimeStackDbContext.DbSets.g.cs      DbSet<T> properties
+//
+// HOW TO RUN
+//   Visual Studio : right-click this file > Run Custom Tool (or save it).
+//   Command line : dotnet tool install -g dotnet-t4
+//                  t4 Persistence.tt -r <path to System.Data.SqlClient.dll>
+//
+// CONNECTION STRING (first match wins)
+//   1. Environment variable TIMESTACK_CONNECTION_STRING
+//   2. ConnectionStrings:TimeStackDb in the user secrets of TimeStack.Web
+//
+// Never edit *.g.cs files by hand. Add behaviour in a sibling partial class, or use the
+// ConfigureCustom(...) hook of an entity configuration.
+// =============================================================================================
+
+// ---- settings you may want to change ----------------------------------------------------------
+var domainProject         = "TimeStack.Domain";
+var infrastructureProject = "TimeStack.Infrastructure";
+var webProject            = "TimeStack.Web";
+
+var entityNamespace        = "TimeStack.Domain.Entities";
+var configurationNamespace = "TimeStack.Infrastructure.Persistence.Configurations";
+var contextNamespace       = "TimeStack.Infrastructure.Persistence";
+var contextName            = "TimeStackDbContext";
+
+// Tables that are NOT part of the domain model (ASP.NET Identity is owned by the hand-written
+// ApplicationUser / IdentityDbContext setup; the rest is tooling).
+Func<string, bool> isExcluded = name =>
+    name.StartsWith("AspNet", StringComparison.OrdinalIgnoreCase)
+    || name.Equals("__EFMigrationsHistory", StringComparison.OrdinalIgnoreCase)
+    || name.Equals("sysdiagrams", StringComparison.OrdinalIgnoreCase);
+
+// Table name -> entity name, for plurals the simple singulariser gets wrong.   e.g. { "People", "Person" }
+var entityNameOverrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+{
+};
+
+// "Table.Column" -> property name, e.g. to fix a column typo without renaming it in the database:
+//   { "DatePrecisions.DatePercisionUUID", "DatePrecisionUuid" }
+var propertyNameOverrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+{
+};
+
+// ---- locations (derived from this template's folder) ------------------------------------------
+var templateDirectory = Path.GetDirectoryName(Host.TemplateFile);
+var srcDirectory      = Path.GetFullPath(Path.Combine(templateDirectory, "..", "..", ".."));
+
+var entitiesDirectory       = Path.Combine(srcDirectory, domainProject, "Entities");
+var configurationsDirectory = Path.Combine(srcDirectory, infrastructureProject, "Persistence", "Configurations");
+var contextDirectory        = Path.Combine(srcDirectory, infrastructureProject, "Persistence");
+
+// ---- read the schema --------------------------------------------------------------------------
+var connectionString = ConnectionStringLocator.Locate(Path.Combine(srcDirectory, webProject, webProject + ".csproj"));
+var tables = new SchemaReader(connectionString, isExcluded, entityNameOverrides, propertyNameOverrides).Read();
+
+// ---- generate ---------------------------------------------------------------------------------
+var files = new GeneratedFileWriter();
+var entities       = new EntityGenerator(entityNamespace);
+var configurations = new ConfigurationGenerator(configurationNamespace, entityNamespace);
+var dbContext      = new DbContextGenerator(contextNamespace, entityNamespace, contextName);
+
+foreach (var table in tables)
+{
+    files.Write(Path.Combine(entitiesDirectory, entities.FileName(table)), entities.Generate(table));
+    files.Write(Path.Combine(configurationsDirectory, configurations.FileName(table)), configurations.Generate(table));
+}
+files.Write(Path.Combine(contextDirectory, dbContext.FileName), dbContext.Generate(tables));
+
+files.DeleteStale(entitiesDirectory);
+files.DeleteStale(configurationsDirectory);
+#>
+Generated from the TimeStack database schema. Do not edit by hand - run Persistence.tt instead.
+
+Tables (<#= tables.Count #>):
+<# foreach (var table in tables) { #>
+  <#= table.Schema #>.<#= table.Name #> -> <#= table.EntityName #>
+<# } #>
+<#@ include file="SchemaReader.ttinclude" #>
+<#@ include file="FileWriter.ttinclude" #>
+<#@ include file="EntityGenerator.ttinclude" #>
+<#@ include file="ConfigurationGenerator.ttinclude" #>
+<#@ include file="DbContextGenerator.ttinclude" #>

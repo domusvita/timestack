@@ -1,0 +1,50 @@
+<#@ import namespace="System" #>
+<#@ import namespace="System.Collections.Generic" #>
+<#@ import namespace="System.Linq" #>
+<#@ import namespace="System.Text" #>
+<#+
+// ---------------------------------------------------------------------------------------------
+// DbContextGenerator.ttinclude
+//
+// Emits TimeStackDbContext.DbSets.g.cs: the DbSet<T> properties for every generated entity. It
+// extends the hand-written (partial) TimeStackDbContext, which keeps the Identity setup and calls
+// ApplyConfigurationsFromAssembly.
+// ---------------------------------------------------------------------------------------------
+class DbContextGenerator
+{
+    readonly string _namespace;
+    readonly string _entityNamespace;
+    readonly string _contextName;
+
+    public DbContextGenerator(string contextNamespace, string entityNamespace, string contextName)
+    {
+        _namespace = contextNamespace;
+        _entityNamespace = entityNamespace;
+        _contextName = contextName;
+    }
+
+    public string FileName { get { return _contextName + ".DbSets.g.cs"; } }
+
+    public string Generate(IEnumerable<DbTable> tables)
+    {
+        var sb = new StringBuilder();
+        sb.Append(GeneratedFileWriter.Header);
+        sb.AppendLine();
+        sb.AppendLine("using Microsoft.EntityFrameworkCore;");
+        sb.AppendLine("using " + _entityNamespace + ";");
+        sb.AppendLine();
+        sb.AppendLine("namespace " + _namespace + ";");
+        sb.AppendLine();
+        sb.AppendLine("public partial class " + _contextName);
+        sb.AppendLine("{");
+
+        var sets = tables.Select(t =>
+            "    /// <summary>Gets the set of <see cref=\"" + t.EntityName + "\"/> rows (<c>" + t.Schema + "." + t.Name + "</c>).</summary>\n" +
+            "    public DbSet<" + t.EntityName + "> " + t.Name + " => Set<" + t.EntityName + ">();");
+        sb.AppendLine(string.Join("\n\n", sets));
+
+        sb.AppendLine("}");
+        return sb.ToString();
+    }
+}
+#>

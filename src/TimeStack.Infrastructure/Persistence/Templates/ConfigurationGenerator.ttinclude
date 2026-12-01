@@ -1,0 +1,176 @@
+<#@ import namespace="System" #>
+<#@ import namespace="System.Collections.Generic" #>
+<#@ import namespace="System.Linq" #>
+<#@ import namespace="System.Text" #>
+<#+
+// ---------------------------------------------------------------------------------------------
+// ConfigurationGenerator.ttinclude
+//
+// Emits one IEntityTypeConfiguration<T> per table into TimeStack.Infrastructure/Persistence/
+// Configurations. TimeStackDbContext picks them up with ApplyConfigurationsFromAssembly.
+//
+// Each class exposes a `partial void ConfigureCustom(...)` hook so hand-written tweaks can live in
+// a separate file and survive regeneration.
+// ---------------------------------------------------------------------------------------------
+class ConfigurationGenerator
+{
+    readonly string _namespace;
+    readonly string _entityNamespace;
+
+    public ConfigurationGenerator(string configurationNamespace, string entityNamespace)
+    {
+        _namespace = configurationNamespace;
+        _entityNamespace = entityNamespace;
+    }
+
+    public string FileName(DbTable table)
+    {
+        return table.EntityName + "Configuration.g.cs";
+    }
+
+    public string Generate(DbTable table)
+    {
+        var entity = table.EntityName;
+        var sb = new StringBuilder();
+        sb.Append(GeneratedFileWriter.Header);
+        sb.AppendLine();
+        sb.AppendLine("using Microsoft.EntityFrameworkCore;");
+        sb.AppendLine("using Microsoft.EntityFrameworkCore.Metadata.Builders;");
+        sb.AppendLine("using " + _entityNamespace + ";");
+        sb.AppendLine();
+        sb.AppendLine("namespace " + _namespace + ";");
+        sb.AppendLine();
+        sb.AppendLine("/// <summary>");
+        sb.AppendLine("/// Maps <see cref=\"" + entity + "\"/> to <c>" + table.Schema + "." + table.Name + "</c>.");
+        sb.AppendLine("/// </summary>");
+        sb.AppendLine("public partial class " + entity + "Configuration : IEntityTypeConfiguration<" + entity + ">");
+        sb.AppendLine("{");
+        sb.AppendLine("    /// <inheritdoc/>");
+        sb.AppendLine("    public void Configure(EntityTypeBuilder<" + entity + "> builder)");
+        sb.AppendLine("    {");
+
+        // table + key
+        sb.AppendLine("        builder.ToTable(" + CodeText.Literal(table.Name) + (table.Schema == "dbo" ? "" : ", " + CodeText.Literal(table.Schema)) + ");");
+        sb.AppendLine();
+        sb.AppendLine("        builder.HasKey(" + CodeText.Selector("e", table.PrimaryKey) + ")" + ".HasName(" + CodeText.Literal(table.PrimaryKeyName) + ");");
+
+        // columns
+        foreach (var column in table.Columns)
+        {
+            var calls = PropertyCalls(table, column);
+            if (calls.Count == 0) continue;
+
+            sb.AppendLine();
+            sb.AppendLine("        builder.Property(e => e." + column.PropertyName + ")");
+            for (var i = 0; i < calls.Count; i++)
+                sb.AppendLine("            ." + calls[i] + (i == calls.Count - 1 ? ";" : ""));
+        }
+
+        // indexes
+        foreach (var index in table.Indexes)
+        {
+            sb.AppendLine();
+            sb.Append("        builder.HasIndex(" + CodeText.Selector("e", index.Columns) + ", " + CodeText.Literal(index.Name) + ")");
+            if (index.IsUnique) sb.Append("\n            .IsUnique()");
+            if (index.Filter != null) sb.Append("\n            .HasFilter(" + CodeText.Literal(index.Filter) + ")");
+            sb.AppendLine(";");
+        }
+
+        // relationships (this table is the dependent side)
+        foreach (var fk in table.ForeignKeys)
+        {
+            sb.AppendLine();
+            sb.AppendLine("        builder.HasOne(d => d." + fk.ReferenceName + ")");
+            sb.AppendLine("            .WithMany(p => p." + fk.CollectionName + ")");
+            sb.AppendLine("            .HasForeignKey(" + CodeText.Selector("d", fk.DependentColumns) + ")");
+            sb.AppendLine("            .OnDelete(DeleteBehavior." + DeleteBehavior(fk.DeleteAction) + ")");
+            sb.AppendLine("            .HasConstraintName(" + CodeText.Literal(fk.Name) + ");");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("        ConfigureCustom(builder);");
+        sb.AppendLine("    }");
+        sb.AppendLine();
+        sb.AppendLine("    /// <summary>Hook for hand-written configuration that must survive regeneration.</summary>");
+        sb.AppendLine("    /// <param name=\"builder\">The builder for <see cref=\"" + entity + "\"/>.</param>");
+        sb.AppendLine("    partial void ConfigureCustom(EntityTypeBuilder<" + entity + "> builder);");
+        sb.AppendLine("}");
+        return sb.ToString();
+    }
+
+    static List<string> PropertyCalls(DbTable table, DbColumn column)
+    {
+        var calls = new List<string>();
+
+        if (column.PropertyName != column.Name)
+            calls.Add("HasColumnName(" + CodeText.Literal(column.Name) + ")");
+
+        // Text
+        if (column.IsString)
+        {
+            if (column.SqlType == "xml" || column.SqlType == "text" || column.SqlType == "ntext")
+                calls.Add("HasColumnType(" + CodeText.Literal(column.SqlType) + ")");
+            else
+            {
+                if (column.MaxLength > 0) calls.Add("HasMaxLength(" + column.MaxLength + ")");
+                if (!column.IsUnicode) calls.Add("IsUnicode(false)");
+                if (column.IsFixedLength) calls.Add("IsFixedLength()");
+            }
+        }
+
+        // Numbers / dates whose EF default mapping differs from the actual column type
+        switch (column.SqlType)
+        {
+            case "decimal":
+            case "numeric":
+                calls.Add("HasPrecision(" + column.Precision + ", " + column.Scale + ")");
+                break;
+            case "money":
+            case "smallmoney":
+            case "datetime":
+            case "smalldatetime":
+                calls.Add("HasColumnType(" + CodeText.Literal(column.SqlType) + ")");
+                break;
+            case "datetime2":
+            case "datetimeoffset":
+            case "time":
+                if (column.Scale != 7) calls.Add("HasPrecision(" + column.Scale + ")");
+                break;
+        }
+
+        if ((column.SqlType == "binary" || column.SqlType == "varbinary") && column.MaxLength > 0)
+            calls.Add("HasMaxLength(" + column.MaxLength + ")");
+
+        // Value generation
+        if (column.IsRowVersion)
+            calls.Add("IsRowVersion()");
+        else if (column.IsComputed && column.ComputedSql != null)
+            calls.Add("HasComputedColumnSql(" + CodeText.Literal(column.ComputedSql) + ")");
+        else if (column.IsIdentity)
+            calls.Add("ValueGeneratedOnAdd()");
+        else if (table.PrimaryKey.Count == 1 && table.PrimaryKey[0] == column && IsIntegral(column.ClrType))
+            calls.Add("ValueGeneratedNever()");      // otherwise EF assumes an integer key is an identity column
+
+        if (column.DefaultSql != null && !column.IsRowVersion)
+            calls.Add("HasDefaultValueSql(" + CodeText.Literal(column.DefaultSql) + ")");
+
+        return calls;
+    }
+
+    static bool IsIntegral(string clrType)
+    {
+        return clrType == "int" || clrType == "long" || clrType == "short" || clrType == "byte";
+    }
+
+    static string DeleteBehavior(string action)
+    {
+        switch (action)
+        {
+            case "CASCADE": return "Cascade";
+            case "SET_NULL": return "SetNull";
+            case "SET_DEFAULT": return "ClientSetNull";   // EF has no SET DEFAULT behaviour; the database enforces it
+            default: return "NoAction";
+        }
+    }
+}
+#>
